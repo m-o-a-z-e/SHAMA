@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SHAMA - Melanoma CV Analyzer</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-row">
+      <div class="brand">
+        <span class="logo">S</span>
+        <div>
+          <h1>SHAMA</h1>
+          <p>Melanoma Detection &amp; Computer Vision Pipeline</p>
+        </div>
+      </div>
+      <span class="tag">EfficientNet-B0 · OpenCV</span>
+    </div>
+  </header>
+
+  <main class="wrap layout">
+    <section class="card">
+      <h2>Upload Dermoscopic Image</h2>
+      <label id="dropZone" class="drop-zone" for="fileInput">
+        <input id="fileInput" type="file" accept="image/*" hidden />
+        <div id="placeholder">
+          <p class="drop-title">Drop an image here or click to browse</p>
+          <span class="muted">JPG, PNG, or WebP (resized to 224x224)</span>
+        </div>
+        <img id="preview" class="preview hidden" alt="Preview" />
+      </label>
+
+      <div class="controls">
+        <label class="toggle">
+          <input id="hairToggle" type="checkbox" checked />
+          <span>DullRazor Hair Removal (Black-Hat / Top-Hat)</span>
+        </label>
+        <label class="slider-row">
+          <span>Malignant Threshold: <strong id="threshVal">0.50</strong></span>
+          <input id="threshSlider" type="range" min="0.10" max="0.90" step="0.05" value="0.50" />
+        </label>
+      </div>
+
+      <div class="btn-row">
+        <button id="analyzeBtn" class="btn-primary" disabled>Analyze Image</button>
+        <button id="resetBtn" class="btn-secondary" disabled>Clear</button>
+      </div>
+
+      <p id="errorMsg" class="error hidden"></p>
+      <p class="notice">Academic Computer Vision project - not for medical diagnosis.</p>
+    </section>
+
+    <section class="card">
+      <div id="emptyState" class="empty">
+        <h3>Ready for Analysis</h3>
+        <p class="muted">Upload a skin lesion image to view EfficientNet-B0 classification, Grad-CAM, Morphology, Thinning, N-GON Border, SIFT, and SURF-Hessian.</p>
+      </div>
+
+      <div id="loadingState" class="empty hidden">
+        <div class="spinner"></div>
+        <p class="muted">Running model and CV features...</p>
+      </div>
+
+      <div id="resultPanel" class="hidden">
+        <div class="verdict">
+          <div>
+            <span class="muted">Prediction</span>
+            <div class="verdict-line">
+              <span id="predBadge" class="badge">-</span>
+              <strong id="confText" class="conf">0%</strong>
+            </div>
+          </div>
+          <div class="bars">
+            <div>
+              <span>Benign: <strong id="benignPct">0%</strong></span>
+              <div class="track"><div id="benignBar" class="fill benign"></div></div>
+            </div>
+            <div>
+              <span>Malignant: <strong id="maligPct">0%</strong></span>
+              <div class="track"><div id="maligBar" class="fill malig"></div></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="tabs" id="tabBar">
+          <button class="tab active" data-key="gradcam">Grad-CAM</button>
+          <button class="tab" data-key="preprocessed">Hair Removed</button>
+          <button class="tab" data-key="mask">Otsu Mask</button>
+          <button class="tab" data-key="skeleton">Skeleton (Thinning)</button>
+          <button class="tab" data-key="ngon_border">N-GON Border</button>
+          <button class="tab" data-key="sift">SIFT</button>
+          <button class="tab" data-key="surf_hessian">SURF-Hessian</button>
+        </div>
+
+        <div class="stage">
+          <img id="stageImg" alt="CV Visualization" />
+          <p id="stageCaption" class="muted"></p>
+        </div>
+
+        <div class="metrics-grid">
+          <div class="metric"><span>Hair Coverage</span><strong id="mHair">-</strong></div>
+          <div class="metric"><span>Lesion Area</span><strong id="mArea">-</strong></div>
+          <div class="metric"><span>Asymmetry</span><strong id="mAsym">-</strong></div>
+          <div class="metric"><span>Border Irregularity</span><strong id="mIrreg">-</strong></div>
+          <div class="metric"><span>N-GON IoU</span><strong id="mIou">-</strong></div>
+          <div class="metric"><span>Polygon Vertices</span><strong id="mVerts">-</strong></div>
+          <div class="metric"><span>SIFT Keypoints</span><strong id="mSift">-</strong></div>
+          <div class="metric"><span>SURF-Hessian Kps</span><strong id="mSurf">-</strong></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const CAPTIONS = {
+      gradcam: "Grad-CAM heatmap over the final convolutional block of EfficientNet-B0.",
+      preprocessed: "DullRazor morphological hair removal (Black-Hat + Top-Hat + Telea Inpainting).",
+      mask: "Otsu thresholding cleaned with Morphological Opening and Closing.",
+      skeleton: "Morphological Thinning (skeletonization) and lesion reflection asymmetry.",
+      ngon_border: "Approximated lesion polygon (green, yellow vertices) vs. ideal 16-GON (red).",
+      sift: "SIFT scale- and rotation-invariant texture keypoints.",
+      surf_hessian: "SURF-style Integral Image and Approximate Hessian blob keypoints.",
+    };
+
+    let selectedFile = null;
+    let visuals = {};
+    let activeTab = "gradcam";
+    const $ = (id) => document.getElementById(id);
+
+    $("threshSlider").addEventListener("input", (e) => {
+      $("threshVal").textContent = Number(e.target.value).toFixed(2);
+    });
+
+    function pickFile(f) {
+      if (!f) return;
+      selectedFile = f;
+      $("errorMsg").classList.add("hidden");
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        $("preview").src = e.target.result;
+        $("preview").classList.remove("hidden");
+        $("placeholder").classList.add("hidden");
+        $("analyzeBtn").disabled = false;
+        $("resetBtn").disabled = false;
+      };
+      reader.readAsDataURL(f);
+    }
+
+    $("fileInput").addEventListener("change", (e) => pickFile(e.target.files[0]));
+    $("dropZone").addEventListener("dragover", (e) => { e.preventDefault(); $("dropZone").classList.add("over"); });
+    $("dropZone").addEventListener("dragleave", () => $("dropZone").classList.remove("over"));
+    $("dropZone").addEventListener("drop", (e) => {
+      e.preventDefault();
+      $("dropZone").classList.remove("over");
+      pickFile(e.dataTransfer.files[0]);
+    });
+
+    function showTab(key) {
+      activeTab = key;
+      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.key === key));
+      if (visuals[key]) $("stageImg").src = visuals[key];
+      $("stageCaption").textContent = CAPTIONS[key] || "";
+    }
+
+    $("tabBar").addEventListener("click", (e) => {
+      if (e.target.classList.contains("tab")) showTab(e.target.dataset.key);
+    });
+
+    $("analyzeBtn").addEventListener("click", async () => {
+      if (!selectedFile) return;
+      $("errorMsg").classList.add("hidden");
+      $("emptyState").classList.add("hidden");
+      $("resultPanel").classList.add("hidden");
+      $("loadingState").classList.remove("hidden");
+      $("analyzeBtn").disabled = true;
+
+      const form = new FormData();
+      form.append("file", selectedFile);
+      form.append("hair_removal", $("hairToggle").checked);
+      form.append("threshold", $("threshSlider").value);
+
+      try {
+        const res = await fetch("/analyze", { method: "POST", body: form });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Analysis failed");
+
+        const isMalig = data.prediction === "Malignant";
+        $("predBadge").textContent = data.prediction;
+        $("predBadge").className = `badge ${isMalig ? "malig" : "benign"}`;
+        $("confText").textContent = `${data.confidence}%`;
+        $("benignPct").textContent = `${data.probabilities.Benign}%`;
+        $("maligPct").textContent = `${data.probabilities.Malignant}%`;
+        $("benignBar").style.width = `${data.probabilities.Benign}%`;
+        $("maligBar").style.width = `${data.probabilities.Malignant}%`;
+
+        const m = data.metrics;
+        $("mHair").textContent = `${m.hair_coverage_pct}%`;
+        $("mArea").textContent = `${m.lesion_area_pct}%`;
+        $("mAsym").textContent = m.asymmetry_score;
+        $("mIrreg").textContent = m.border_irregularity;
+        $("mIou").textContent = m.ngon_iou;
+        $("mVerts").textContent = m.polygon_vertices;
+        $("mSift").textContent = m.sift_keypoints;
+        $("mSurf").textContent = m.surf_hessian_keypoints;
+
+        visuals = data.visuals;
+        showTab(activeTab);
+
+        $("loadingState").classList.add("hidden");
+        $("resultPanel").classList.remove("hidden");
+      } catch (err) {
+        $("loadingState").classList.add("hidden");
+        $("emptyState").classList.remove("hidden");
+        $("errorMsg").textContent = err.message;
+        $("errorMsg").classList.remove("hidden");
+      } finally {
+        $("analyzeBtn").disabled = false;
+      }
+    });
+
+    $("resetBtn").addEventListener("click", () => {
+      selectedFile = null;
+      visuals = {};
+      $("fileInput").value = "";
+      $("preview").classList.add("hidden");
+      $("placeholder").classList.remove("hidden");
+      $("resultPanel").classList.add("hidden");
+      $("emptyState").classList.remove("hidden");
+      $("analyzeBtn").disabled = true;
+      $("resetBtn").disabled = true;
+    });
+  </script>
+</body>
+</html>
